@@ -95,6 +95,8 @@ type agyACPSession struct {
 	turnDeadline      time.Time
 	usageIncomplete   bool
 	contextPrompt     int64
+	// Context window size agy reported in its last "usage_update" (0 = none yet).
+	agentWindow int
 }
 
 func newAgyACPSession(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int) (*agyACPSession, error) {
@@ -165,10 +167,18 @@ func (s *agyACPSession) initializeACP(resumeID string) error {
 	}
 	var created struct {
 		SessionID string `json:"sessionId"`
+		Meta      struct {
+			Antigravity struct {
+				Tier struct {
+					Name string `json:"name"`
+				} `json:"tier"`
+			} `json:"antigravity"`
+		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(reply, &created); err != nil || created.SessionID == "" {
 		return fmt.Errorf("antigravity ACP %s returned no session id", method)
 	}
+	setAgyTier(created.Meta.Antigravity.Tier.Name)
 	s.chatID.Store(created.SessionID)
 	if s.model != "" {
 		if err := s.setACPOption("session/set_model", map[string]any{"sessionId": created.SessionID, "modelId": s.model}, true); err != nil {
@@ -181,7 +191,7 @@ func (s *agyACPSession) initializeACP(resumeID string) error {
 		}
 	}
 	if s.mode != "yolo" {
-		if err := s.setACPOption("session/set_mode", map[string]any{"sessionId": created.SessionID, "modeId": s.mode}, s.mode == "" || s.mode == "default"); err != nil {
+		if err := s.setACPOption("session/set_mode", map[string]any{"sessionId": created.SessionID, "modeId": agyACPModeID(s.mode)}, s.mode == "" || s.mode == "default"); err != nil {
 			return err
 		}
 	}
@@ -489,7 +499,11 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 		if promptID >= s.contextPrompt {
 			s.contextPrompt = promptID
 			s.usageMu.Lock()
-			s.lastUsage = &core.ContextUsage{UsedTokens: u.Input + u.Cache, TotalTokens: u.Input + u.Cache + u.Output, InputTokens: u.Input, CachedInputTokens: u.Cache, OutputTokens: u.Output, ReasoningOutputTokens: u.Thought, ContextWindow: antigravityContextWindow(s.model, s.ctxWindowOverride)}
+			window := antigravityContextWindow(s.model, s.ctxWindowOverride)
+			if s.ctxWindowOverride <= 0 && s.agentWindow > 0 {
+				window = s.agentWindow
+			}
+			s.lastUsage = &core.ContextUsage{UsedTokens: u.Input + u.Cache, TotalTokens: u.Input + u.Cache + u.Output, InputTokens: u.Input, CachedInputTokens: u.Cache, OutputTokens: u.Output, ReasoningOutputTokens: u.Thought, ContextWindow: window}
 			s.usageMu.Unlock()
 		}
 	} else {
@@ -533,6 +547,8 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 			Status   string          `json:"status"`
 			RawInput map[string]any  `json:"rawInput"`
 			Content  json.RawMessage `json:"content"`
+			Used     int             `json:"used"` // usage_update: tokens in context
+			Size     int             `json:"size"` // usage_update: context window
 		} `json:"update"`
 	}
 	if json.Unmarshal(params, &notification) != nil || notification.SessionID != s.CurrentSessionID() {
@@ -540,6 +556,19 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 	}
 	u := notification.Update
 	switch u.Kind {
+	case "usage_update":
+		// agy reports the real context occupancy and window of the active model.
+		if u.Size > 0 {
+			s.agentWindow = u.Size
+		}
+		s.usageMu.Lock()
+		if s.lastUsage != nil && u.Size > 0 && s.ctxWindowOverride <= 0 {
+			s.lastUsage.ContextWindow = u.Size
+		}
+		if s.lastUsage != nil && u.Used > 0 {
+			s.lastUsage.UsedTokens = u.Used
+		}
+		s.usageMu.Unlock()
 	case "agent_message_chunk":
 		var content struct {
 			Type string `json:"type"`

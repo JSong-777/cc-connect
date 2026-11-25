@@ -42,6 +42,39 @@ type Agent struct {
 	activeIdx    int
 	sessionEnv   []string
 	mu           sync.RWMutex
+
+	// Model list reported by `agy models` (cached; the call takes ~10 s).
+	modelCacheMu sync.Mutex
+	modelCache   []core.ModelOption
+	modelCacheAt time.Time
+}
+
+// agyModelCacheTTL bounds how long the `agy models` list is reused.
+const agyModelCacheTTL = 30 * time.Minute
+
+// agyReasoningEfforts are the values agy ACP accepts for the "thought_level" config option.
+var agyReasoningEfforts = []string{"low", "medium", "high", "xhigh"}
+
+// agyTier remembers the subscription tier agy reported in its last ACP session/new
+// reply (e.g. "Google AI Pro"), for /usage.
+var agyTier struct {
+	sync.Mutex
+	name string
+}
+
+func setAgyTier(name string) {
+	if name = strings.TrimSpace(name); name == "" {
+		return
+	}
+	agyTier.Lock()
+	agyTier.name = name
+	agyTier.Unlock()
+}
+
+func getAgyTier() string {
+	agyTier.Lock()
+	defer agyTier.Unlock()
+	return agyTier.name
 }
 
 func New(opts map[string]any) (core.Agent, error) {
@@ -96,6 +129,10 @@ func normalizeMode(raw string) string {
 		return "yolo"
 	case "plan", "sandbox":
 		return "plan"
+	case "accept-edits", "acceptedits", "accept_edits":
+		return "accept-edits"
+	case "agy-auto", "smart", "safe-auto":
+		return "agy-auto"
 	default:
 		return "default"
 	}
@@ -139,6 +176,9 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	if models := a.configuredModels(); len(models) > 0 {
 		return models
 	}
+	if models := a.fetchModelsFromCLI(ctx); len(models) > 0 {
+		return models
+	}
 	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
 		return models
 	}
@@ -148,6 +188,92 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 		{Name: "gemini-2.5-pro", Desc: "Gemini 2.5 Pro"},
 		{Name: "gemini-2.5-flash", Desc: "Gemini 2.5 Flash"},
 	}
+}
+
+// fetchModelsFromCLI asks the agy CLI itself (`agy models`) for the models the
+// signed-in account can use. The output is one "<id>\t<display name>" per line.
+// It runs with the project's env (e.g. HTTPS_PROXY), because agy needs network
+// access to list models. Results are cached for agyModelCacheTTL.
+func (a *Agent) fetchModelsFromCLI(ctx context.Context) []core.ModelOption {
+	a.modelCacheMu.Lock()
+	defer a.modelCacheMu.Unlock()
+	if len(a.modelCache) > 0 && time.Since(a.modelCacheAt) < agyModelCacheTTL {
+		return append([]core.ModelOption(nil), a.modelCache...)
+	}
+
+	a.mu.RLock()
+	command := a.cmd
+	args := append(append([]string{}, a.cliExtraArgs...), "models")
+	workDir := a.workDir
+	env := append([]string(nil), a.configEnv...)
+	env = append(env, a.providerEnvLocked()...)
+	env = append(env, a.sessionEnv...)
+	a.mu.RUnlock()
+
+	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, command, args...)
+	cmd.Dir = workDir
+	cmd.Env = core.MergeEnv(os.Environ(), env)
+	cmd.WaitDelay = time.Second
+	output, err := cmd.Output()
+	if err != nil {
+		slog.Debug("antigravity: agy models failed", "error", err)
+		return nil
+	}
+	models := parseAgyModels(string(output))
+	if len(models) > 0 {
+		a.modelCache = models
+		a.modelCacheAt = time.Now()
+	}
+	return append([]core.ModelOption(nil), models...)
+}
+
+// parseAgyModels parses `agy models` output: "<id>\t<display name>" per line;
+// other lines (progress messages, errors) are ignored.
+func parseAgyModels(output string) []core.ModelOption {
+	var models []core.ModelOption
+	seen := map[string]bool{}
+	for _, line := range strings.Split(output, "\n") {
+		id, desc, ok := strings.Cut(strings.TrimRight(line, "\r"), "\t")
+		id = strings.TrimSpace(id)
+		if !ok || id == "" || strings.ContainsAny(id, " :") || seen[id] {
+			continue
+		}
+		seen[id] = true
+		models = append(models, core.ModelOption{Name: id, Desc: strings.TrimSpace(desc)})
+	}
+	return models
+}
+
+// ReasoningEffortSwitcher: agy ACP "thought_level". Takes effect when the
+// session is (re)started, which the engine does after /reasoning.
+func (a *Agent) SetReasoningEffort(effort string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.effort = strings.ToLower(strings.TrimSpace(effort))
+	slog.Info("antigravity: reasoning effort changed", "effort", a.effort)
+}
+
+func (a *Agent) GetReasoningEffort() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.effort
+}
+
+func (a *Agent) AvailableReasoningEfforts() []string {
+	return append([]string(nil), agyReasoningEfforts...)
+}
+
+// GetUsage reports the subscription tier agy announced (e.g. "Google AI Pro").
+// agy exposes no quota numbers over ACP; per-turn token usage and context
+// occupancy are shown in the reply footer instead.
+func (a *Agent) GetUsage(_ context.Context) (*core.UsageReport, error) {
+	tier := getAgyTier()
+	if tier == "" {
+		tier = "tier unknown until the first message of this run"
+	}
+	return &core.UsageReport{Provider: "antigravity", AccountID: "Antigravity", Plan: tier}, nil
 }
 
 func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
@@ -294,7 +420,17 @@ func (a *Agent) PermissionModes() []core.PermissionModeInfo {
 		{Key: "default", Name: "Default", NameZh: "默认", Desc: "Ask for approval through cc-connect on each tool use", DescZh: "每次工具调用都通过 cc-connect 请求确认"},
 		{Key: "yolo", Name: "YOLO", NameZh: "全自动", Desc: "Auto-approve all tool calls", DescZh: "自动批准所有工具调用"},
 		{Key: "plan", Name: "Plan", NameZh: "规划模式", Desc: "Read-only plan mode in sandbox", DescZh: "只读沙箱规划模式"},
+		{Key: "accept-edits", Name: "Accept edits", NameZh: "自动改文件", Desc: "agy approves file edits in the workspace; commands still ask", DescZh: "工作区内改文件自动批准，执行命令仍要确认"},
+		{Key: "agy-auto", Name: "Auto (agy)", NameZh: "智能自动", Desc: "agy approves edits and safe commands; asks before irreversible actions", DescZh: "改文件和安全命令自动批准，不可逆操作前仍要确认"},
 	}
+}
+
+// agyACPModeID maps a cc-connect permission mode key to agy's ACP mode id.
+func agyACPModeID(mode string) string {
+	if mode == "agy-auto" {
+		return "auto"
+	}
+	return mode
 }
 
 func (a *Agent) CommandDirs() []string {
@@ -321,7 +457,8 @@ func (a *Agent) SkillDirs() []string {
 	return dirs
 }
 
-func (a *Agent) CompressCommand() string { return "" }
+// CompressCommand: agy advertises a native "/compact" command over ACP.
+func (a *Agent) CompressCommand() string { return "/compact" }
 
 func (a *Agent) ProjectMemoryFile() string {
 	absDir, err := filepath.Abs(a.workDir)
