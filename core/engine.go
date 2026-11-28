@@ -11826,15 +11826,27 @@ func (e *Engine) cmdCompress(p Platform, msg *Message) {
 		}
 	}
 
-	if !hasState || state == nil || state.agentSession == nil || !state.agentSession.Alive() {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCompressNoSession))
-		return
-	}
-
 	session := sessions.GetOrCreateActive(msg.SessionKey)
 	lockGen, locked := session.TryLock()
 	if !locked {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+		return
+	}
+
+	// agy-local: after a cc-connect restart (or idle reap) the agent process is only
+	// spawned by the next normal message, so /compress used to answer "no active
+	// session" although the saved conversation exists. Resume it here first.
+	if (!hasState || state == nil || state.agentSession == nil || !state.agentSession.Alive()) &&
+		agent == e.agent && session.GetAgentSessionID() != "" {
+		slog.Info("compress: resuming saved agent session before compress",
+			"session_key", msg.SessionKey, "agent_session", session.GetAgentSessionID())
+		state = e.getOrCreateInteractiveStateWith(iKey, p, msg.ReplyCtx, session, sessions, nil, "")
+		hasState = state != nil
+	}
+
+	if !hasState || state == nil || state.agentSession == nil || !state.agentSession.Alive() {
+		session.Unlock(lockGen)
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCompressNoSession))
 		return
 	}
 
@@ -14559,7 +14571,7 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 		return e.simpleCard(e.i18n.T(MsgCardTitleModel), "indigo", e.i18n.T(MsgModelNotSupported))
 	}
 
-	fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+	fetchCtx, cancel := context.WithTimeout(e.ctx, 15*time.Second)
 	defer cancel()
 	models := switcher.AvailableModels(fetchCtx)
 	current := switcher.GetModel()

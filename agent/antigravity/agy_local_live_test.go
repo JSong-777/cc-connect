@@ -137,3 +137,76 @@ func TestAgyLocalLive_AgyModes(t *testing.T) {
 		t.Logf("mode %s accepted by agy ACP (session/set_mode)", mode)
 	}
 }
+
+// agy-local 2026-11-26: agy streams its reasoning as agent_thought_chunk over ACP
+// (no setting needed; trivial prompts may produce none); it must reach the engine
+// as EventThinking (before this it was silently dropped).
+func TestAgyLocalLive_ThinkingEvents(t *testing.T) {
+	a := agyLocalLiveAgent(t, "default")
+	a.effort = "high"
+	if m := os.Getenv("CC_AGY_LIVE_MODEL"); m != "" {
+		a.model = m
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	s, err := a.StartSession(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Send("Count the primes below 300 whose digits sum to 10. Reason carefully, then reply with only the number.", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var thinking, text strings.Builder
+	deadline := time.After(150 * time.Second)
+	for {
+		select {
+		case ev := <-s.Events():
+			switch ev.Type {
+			case core.EventError:
+				t.Fatalf("turn failed: %v", ev.Error)
+			case core.EventThinking:
+				thinking.WriteString(ev.Content)
+			case core.EventText:
+				text.WriteString(ev.Content)
+			case core.EventResult:
+				if ev.Done {
+					t.Logf("thinking %d chars: %.200q", thinking.Len(), thinking.String())
+					t.Logf("reply: %q", text.String())
+					if thinking.Len() == 0 {
+						t.Fatal("no EventThinking received")
+					}
+					if strings.Contains(text.String(), thinking.String()) {
+						t.Fatal("thinking leaked into reply text")
+					}
+					return
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out")
+		}
+	}
+}
+
+// agy-local 2026-11-26: after a multi-step turn the footer's context must be agy's own usage_update figure,
+// not the turn's summed prompt tokens (which exceeded the window and showed ctx 100%).
+func TestAgyLocalLive_ContextAfterToolTurn(t *testing.T) {
+	a := agyLocalLiveAgent(t, "yolo")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	s, err := a.StartSession(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	_ = agyLocalTurn(t, s, "Run these three shell commands one at a time, each as its own tool call: `echo one`, `echo two`, `echo three`. Then reply with the single word: done")
+	as := s.(*agyACPSession)
+	cu := as.GetContextUsage()
+	if cu == nil {
+		t.Fatal("no context usage")
+	}
+	t.Logf("used=%d window=%d turn input=%d cached=%d agentUsed=%d", cu.UsedTokens, cu.ContextWindow, cu.InputTokens, cu.CachedInputTokens, as.agentUsed)
+	if as.agentUsed == 0 || cu.UsedTokens != as.agentUsed {
+		t.Fatalf("context should be agy's usage_update figure %d, got %d", as.agentUsed, cu.UsedTokens)
+	}
+}

@@ -88,6 +88,7 @@ type agyACPSession struct {
 	permissions       map[string]agyACPPermission
 	ready             bool
 	text              strings.Builder
+	thought           strings.Builder // agy-local: agent_thought_chunk text, flushed as one EventThinking
 	usage             agyACPTokenUsage
 	turnError         error
 	turnTimer         *time.Timer
@@ -97,6 +98,10 @@ type agyACPSession struct {
 	contextPrompt     int64
 	// Context window size agy reported in its last "usage_update" (0 = none yet).
 	agentWindow int
+	// agy-local 2026-11-26: tokens currently in context from the last "usage_update" (0 = none yet). The prompt
+	// result's usage is summed over every model call of the turn (cached reads included), so a ten-step turn on a
+	// long conversation reported several times the window and the footer sat at ctx 100%.
+	agentUsed int
 }
 
 func newAgyACPSession(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int) (*agyACPSession, error) {
@@ -381,7 +386,18 @@ func (s *agyACPSession) emitACP(event core.Event) {
 	}
 }
 
+// flushACPThought emits the buffered thinking text (agent_thought_chunk) as one
+// EventThinking so Feishu shows agy's reasoning like Claude Code's (agy-local).
+func (s *agyACPSession) flushACPThought() {
+	if s.thought.Len() == 0 {
+		return
+	}
+	s.emitACP(core.Event{Type: core.EventThinking, Content: s.thought.String()})
+	s.thought.Reset()
+}
+
 func (s *agyACPSession) flushACPText(kind core.EventType) {
+	s.flushACPThought()
 	if s.text.Len() == 0 {
 		return
 	}
@@ -503,7 +519,11 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 			if s.ctxWindowOverride <= 0 && s.agentWindow > 0 {
 				window = s.agentWindow
 			}
-			s.lastUsage = &core.ContextUsage{UsedTokens: u.Input + u.Cache, TotalTokens: u.Input + u.Cache + u.Output, InputTokens: u.Input, CachedInputTokens: u.Cache, OutputTokens: u.Output, ReasoningOutputTokens: u.Thought, ContextWindow: window}
+			used := u.Input + u.Cache // fallback only: this is the turn's sum, not the context size
+			if s.agentUsed > 0 {
+				used = s.agentUsed
+			}
+			s.lastUsage = &core.ContextUsage{UsedTokens: used, TotalTokens: u.Input + u.Cache + u.Output, InputTokens: u.Input, CachedInputTokens: u.Cache, OutputTokens: u.Output, ReasoningOutputTokens: u.Thought, ContextWindow: window}
 			s.usageMu.Unlock()
 		}
 	} else {
@@ -562,6 +582,9 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 			s.agentWindow = u.Size
 		}
 		s.usageMu.Lock()
+		if u.Used > 0 {
+			s.agentUsed = u.Used
+		}
 		if s.lastUsage != nil && u.Size > 0 && s.ctxWindowOverride <= 0 {
 			s.lastUsage.ContextWindow = u.Size
 		}
@@ -569,12 +592,21 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 			s.lastUsage.UsedTokens = u.Used
 		}
 		s.usageMu.Unlock()
+	case "agent_thought_chunk", "agent_thinking_chunk":
+		var content struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(u.Content, &content) == nil && content.Text != "" {
+			s.thought.WriteString(content.Text)
+		}
 	case "agent_message_chunk":
 		var content struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		}
 		if json.Unmarshal(u.Content, &content) == nil && content.Type == "text" {
+			s.flushACPThought()
 			s.text.WriteString(content.Text)
 		}
 	case "tool_call":
