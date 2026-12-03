@@ -3,13 +3,16 @@ package antigravity
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
+	_ "modernc.org/sqlite"
 )
 
 func init() {
@@ -601,10 +605,145 @@ type sessionLine struct {
 	} `json:"$set"`
 }
 
+func normalizeWorkspacePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if strings.HasPrefix(p, "file://") {
+		if u, err := url.Parse(p); err == nil {
+			path := u.Path
+			if runtime.GOOS == "windows" && len(path) >= 3 && path[0] == '/' && path[2] == ':' {
+				path = path[1:]
+			}
+			p = path
+		} else {
+			p = strings.TrimPrefix(p, "file:///")
+		}
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	p = filepath.ToSlash(p)
+	p = strings.TrimRight(p, "/")
+	if runtime.GOOS == "windows" {
+		p = strings.ToLower(p)
+	}
+	return p
+}
+
+func workspaceMatches(workDirNorm, rawURIs string) bool {
+	if workDirNorm == "" {
+		return true
+	}
+	var uris []string
+	if err := json.Unmarshal([]byte(rawURIs), &uris); err != nil {
+		return false
+	}
+	for _, u := range uris {
+		if normalizeWorkspacePath(u) == workDirNorm {
+			return true
+		}
+	}
+	return false
+}
+
+func parseAntigravityTime(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	// Format in conversation_summaries.db: "2026-12-03 14:44:29.2462764+00:00"
+	if len(s) > 10 && s[10] == ' ' {
+		s = s[:10] + "T" + s[11:]
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.Local()
+	}
+	if t, err := time.Parse("2006-01-02 15:04:05", raw); err == nil {
+		return t.Local()
+	}
+	return time.Time{}
+}
+
+func listAntigravityCLISessions(homeDir, workDir string) ([]core.AgentSessionInfo, bool, error) {
+	dbPath := filepath.Join(homeDir, ".gemini", "antigravity-cli", "conversation_summaries.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+
+	dsn := fmt.Sprintf("file:%s?mode=ro&_busy_timeout=2000", filepath.ToSlash(dbPath))
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, true, err
+	}
+	defer db.Close()
+
+	rows, err := db.Query(`
+		SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris
+		FROM conversation_summaries
+		WHERE parent_conversation_id = '' AND killed = 0
+		ORDER BY last_modified_time DESC
+	`)
+	if err != nil {
+		return nil, true, err
+	}
+	defer rows.Close()
+
+	workDirNorm := normalizeWorkspacePath(workDir)
+	var sessions []core.AgentSessionInfo
+	for rows.Next() {
+		var id, title, preview, lastMod, workspaceURIs string
+		var stepCount int
+		if err := rows.Scan(&id, &title, &preview, &stepCount, &lastMod, &workspaceURIs); err != nil {
+			continue
+		}
+		if id == "" || !workspaceMatches(workDirNorm, workspaceURIs) {
+			continue
+		}
+		summary := strings.TrimSpace(title)
+		if summary == "" {
+			for _, line := range strings.Split(preview, "\n") {
+				line = strings.TrimSpace(line)
+				if line != "" {
+					summary = line
+					break
+				}
+			}
+		}
+		if summary == "" {
+			summary = id
+		}
+		if utf8.RuneCountInString(summary) > 60 {
+			summary = string([]rune(summary)[:60]) + "..."
+		}
+		sessions = append(sessions, core.AgentSessionInfo{
+			ID:           id,
+			Summary:      summary,
+			MessageCount: stepCount,
+			ModifiedAt:   parseAntigravityTime(lastMod),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, true, err
+	}
+	return sessions, true, nil
+}
+
 func listAntigravitySessions(workDir string) ([]core.AgentSessionInfo, error) {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return nil, fmt.Errorf("antigravity: cannot determine home dir: %w", err)
+	}
+
+	if sessions, foundDB, err := listAntigravityCLISessions(homeDir, workDir); foundDB {
+		if err == nil {
+			return sessions, nil
+		}
+		slog.Warn("antigravity: failed to read conversation_summaries.db, falling back to legacy chats dir", "error", err)
 	}
 
 	slug := antigravityProjectSlug(workDir)
