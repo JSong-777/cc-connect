@@ -605,9 +605,11 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		}
-		if json.Unmarshal(u.Content, &content) == nil && content.Type == "text" {
+		if json.Unmarshal(u.Content, &content) == nil && content.Type == "text" && content.Text != "" {
 			s.flushACPThought()
-			s.text.WriteString(content.Text)
+			// agy-local.6: emit text chunks immediately instead of buffering until tool_call/end_turn,
+			// preventing stalled Feishu replies while background tasks run and enabling live streaming.
+			s.emitACP(core.Event{Type: core.EventText, Content: content.Text})
 		}
 	case "tool_call":
 		s.flushACPText(core.EventText)

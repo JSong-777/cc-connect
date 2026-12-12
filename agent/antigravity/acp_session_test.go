@@ -344,6 +344,36 @@ func TestAgyACPRejectAfterOriginalResponse(t *testing.T) {
 	}
 }
 
+func TestAgyACPStreamsTextBeforeTurnEnds(t *testing.T) {
+	s := startAgyACPFixture(t)
+	if err := s.Send("stream-open", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	// First chunk must arrive immediately while the turn is still open (before end_turn or cancel).
+	got1 := nextAgyACPEvent(t, s, core.EventText)
+	if got1.Content != "STREAM_PART1_" {
+		t.Fatalf("expected immediate streamed chunk 1, got %q", got1.Content)
+	}
+	got2 := nextAgyACPEvent(t, s, core.EventText)
+	if got2.Content != "STREAM_PART2" {
+		t.Fatalf("expected immediate streamed chunk 2, got %q", got2.Content)
+	}
+	// Now cancel the still-open turn and ensure it terminates cleanly without duplicating text.
+	canceller := s.(interface{ CancelTurn() error })
+	if err := canceller.CancelTurn(); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		ev := nextAgyACPEventAny(t, s)
+		if ev.Type == core.EventText {
+			t.Fatalf("unexpected duplicate buffered text on turn end: %q", ev.Content)
+		}
+		if ev.Type == core.EventResult {
+			break
+		}
+	}
+}
+
 func TestAgyACPNumericStringResponse(t *testing.T) {
 	s := startAgyACPFixture(t)
 	if err := s.Send("quoted", "", nil, nil); err != nil {
@@ -488,6 +518,10 @@ func TestAgyACPHelperProcess(t *testing.T) {
 				if text == "refuse-late" {
 					write(map[string]any{"jsonrpc": "2.0", "id": request.ID, "error": map[string]any{"code": -32603, "message": "input rejected"}})
 				}
+			} else if text == "stream-open" {
+				first = request.ID
+				update(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "STREAM_PART1_"}})
+				update(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "STREAM_PART2"}})
 			} else if text == "quoted" {
 				id, _ := json.Marshal(string(request.ID))
 				end(id, 1, 2, 3)
