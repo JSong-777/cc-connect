@@ -72,7 +72,14 @@ type cardTableColumn struct {
 // native table. When the rows would exceed the component budget, the content
 // stays one markdown element with Markdown tables.
 func buildCardBodyElements(content string) []map[string]any {
+	return buildCardBodyElementsWithLimit(content, cardTableMaxComponents)
+}
+
+func buildCardBodyElementsWithLimit(content string, maxComponents int) []map[string]any {
 	plain := []map[string]any{{"tag": "markdown", "content": content}}
+	if maxComponents <= 1 {
+		return plain
+	}
 	matches := findMarkdownTablesOutsideCodeBlocks(content)
 	if len(matches) == 0 {
 		return plain
@@ -114,7 +121,7 @@ func buildCardBodyElements(content string) []map[string]any {
 		prev = m.end
 	}
 	appendText(content[prev:])
-	if len(elements) == 0 || components > cardTableMaxComponents {
+	if len(elements) == 0 || components > maxComponents {
 		return []map[string]any{{"tag": "markdown", "content": sanitizeCardMarkdownForCard(content)}}
 	}
 	return elements

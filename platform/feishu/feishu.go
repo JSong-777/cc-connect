@@ -3882,8 +3882,16 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 		return fmt.Errorf("%s: invalid reply context type %T", p.tag(), rctx)
 	}
 
-	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
-	msgType, msgBody := buildReplyContent(content)
+	var msgType, msgBody string
+	if isCardJSON(content) {
+		// Pre-built Card 2.0 JSON (e.g. rich card or table-split overflow card):
+		// bypass mention rewriting and markdown wrapping so raw JSON is never
+		// sent as message text or double-wrapped inside another card.
+		msgType, msgBody = larkim.MsgTypeInteractive, content
+	} else {
+		content = p.resolveMentionsInContent(ctx, rc.chatID, content)
+		msgType, msgBody = buildReplyContent(content)
+	}
 
 	if !p.shouldUseThreadOrReplyAPI(rc) {
 		return p.sendNewMessageToChat(ctx, rc, msgType, msgBody)
@@ -3904,8 +3912,13 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 		return p.Reply(ctx, rctx, content)
 	}
 
-	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
-	msgType, msgBody := buildReplyContent(content)
+	var msgType, msgBody string
+	if isCardJSON(content) {
+		msgType, msgBody = larkim.MsgTypeInteractive, content
+	} else {
+		content = p.resolveMentionsInContent(ctx, rc.chatID, content)
+		msgType, msgBody = buildReplyContent(content)
+	}
 	return p.sendNewMessageToChat(ctx, rc, msgType, msgBody)
 }
 
@@ -4138,6 +4151,9 @@ func detectMimeType(data []byte) string {
 }
 
 func buildReplyContent(content string) (msgType string, body string) {
+	if isCardJSON(content) {
+		return larkim.MsgTypeInteractive, content
+	}
 	// Feishu does not generate mention events for <at> tags in card/post
 	// messages sent by bots. Force MsgTypeText when a real mention is present
 	// (resolved to an <at user_id="..."> or <at id=...> tag) so Feishu
@@ -7819,28 +7835,20 @@ func isCardJSON(content string) bool {
 	return strings.Contains(content, `"schema"`) && strings.Contains(content, `"body"`)
 }
 
-// buildCardJSONWithStatus builds a Feishu card JSON with a colored header
-// reflecting the given status. Used as a fallback when rich-card assembly fails.
+// buildCardJSONWithStatus builds a Feishu card JSON reflecting the given status.
+// Used as a fallback when rich-card assembly fails or overflows the size budget.
 func buildCardJSONWithStatus(content string, status core.CardStatus) string {
+	summary := buildRichCardSummary(status, content)
 	content = sanitizeCardMarkdownForCard(content)
-	template := "grey"
-	switch status {
-	case core.CardStatusWorking, core.CardStatusThinking:
-		template = "blue"
-	case core.CardStatusDone:
-		template = "green"
-	case core.CardStatusError:
-		template = "red"
+	cfg := map[string]any{
+		"width_mode": "fill",
+	}
+	if summary != "" {
+		cfg["summary"] = map[string]any{"content": summary}
 	}
 	card := map[string]any{
 		"schema": "2.0",
-		"config": map[string]any{
-			"width_mode": "default", // schema 2.0 field; was wide_screen_mode (schema 1.0)
-		},
-		"header": map[string]any{
-			"template": template,
-			"title":    map[string]any{"tag": "plain_text", "content": ""},
-		},
+		"config": cfg,
 		"body": map[string]any{
 			"elements": []map[string]any{
 				{
@@ -7849,6 +7857,18 @@ func buildCardJSONWithStatus(content string, status core.CardStatus) string {
 				},
 			},
 		},
+	}
+	switch status {
+	case core.CardStatusWorking, core.CardStatusThinking:
+		card["header"] = map[string]any{
+			"template": "blue",
+			"title":    map[string]any{"tag": "plain_text", "content": ""},
+		}
+	case core.CardStatusError:
+		card["header"] = map[string]any{
+			"template": "red",
+			"title":    map[string]any{"tag": "plain_text", "content": "Error"},
+		}
 	}
 	b, _ := json.Marshal(card)
 	return string(b)
@@ -7959,16 +7979,26 @@ type richCardOptions struct {
 }
 
 // buildRichCard renders a Card 2.0 "single-card" turn with collapsible
-// reasoning/tool panels, streaming markdown body, status-colored header, and a
-// pre-composed multi-line statusFooter (engine-owned, includes elapsed).
+// reasoning/tool panels, streaming markdown body, status-colored header while
+// running, and a pre-composed multi-line statusFooter (engine-owned, includes elapsed).
 func buildRichCard(status core.CardStatus, _ string, steps []core.ToolStep, markdown string, streaming bool, statusFooter string, options ...richCardOptions) string {
-	b, err := buildRichCardJSONBytes(status, steps, markdown, streaming, statusFooter, options...)
+	expandTables := !streaming
+	b, err := buildRichCardJSONBytes(status, steps, markdown, streaming, statusFooter, expandTables, options...)
 	if err != nil {
 		slog.Debug("feishu: build rich card marshal failed, fallback to basic card", "error", err)
 		return buildCardJSONWithStatus(markdown, status)
 	}
 	if len(b) <= maxRichCardJSONBytes {
 		return string(b)
+	}
+
+	// Expanded weighted-column tables can bloat JSON bytes on long turns.
+	// Before compacting step history, retry with compact native markdown tables.
+	if expandTables {
+		compact, err := buildRichCardJSONBytes(status, steps, markdown, streaming, statusFooter, false, options...)
+		if err == nil && len(compact) <= maxRichCardJSONBytes {
+			return string(compact)
+		}
 	}
 
 	// Keep Card 2.0 visible when long tool/reasoning history would exceed the
@@ -7984,7 +8014,7 @@ func buildRichCard(status core.CardStatus, _ string, steps []core.ToolStep, mark
 		{perLane: 3, textLen: 80},
 	} {
 		compactSteps := compactRichStepsForCardSize(steps, limit.perLane, limit.textLen)
-		compact, err := buildRichCardJSONBytes(status, compactSteps, markdown, streaming, statusFooter, options...)
+		compact, err := buildRichCardJSONBytes(status, compactSteps, markdown, streaming, statusFooter, false, options...)
 		if err == nil && len(compact) <= maxRichCardJSONBytes {
 			slog.Debug("feishu: rich card exceeded size limit, compacted panels",
 				"original_size", len(b),
@@ -8004,30 +8034,101 @@ func buildRichCard(status core.CardStatus, _ string, steps []core.ToolStep, mark
 	return buildCardJSONWithStatus(fallbackMarkdown, status)
 }
 
-func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markdown string, streaming bool, statusFooter string, options ...richCardOptions) ([]byte, error) {
+var (
+	richSummaryImageRe      = regexp.MustCompile(`!\[([^\]]*)\]\([^)]+\)`)
+	richSummaryWhitespaceRe = regexp.MustCompile(`\s+`)
+)
+
+// buildRichCardSummary extracts a clean plain-text preview for Feishu Card 2.0's
+// config.summary.content (shown in chat list previews and push notifications).
+func buildRichCardSummary(status core.CardStatus, markdown string) string {
+	const maxSummaryRunes = 64
+	var parts []string
+	totalRunes := 0
+	inCodeBlock := false
+	for _, rawLine := range strings.Split(markdown, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "```") {
+			inCodeBlock = !inCodeBlock
+			continue
+		}
+		if line == "" || inCodeBlock {
+			continue
+		}
+		if isMarkdownTableSeparator(line) {
+			continue
+		}
+		// Skip horizontal rules (---, ***, ___).
+		if len(line) >= 3 && strings.Trim(line, "-*_ ") == "" {
+			continue
+		}
+		// Strip markdown image tags and convert links [text](url) -> text.
+		line = richSummaryImageRe.ReplaceAllString(line, "$1")
+		line = mdLinkRe.ReplaceAllString(line, "$1")
+		// Strip leading heading/quote/list/table markers.
+		line = strings.TrimLeft(line, "#> ")
+		if strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") || strings.HasPrefix(line, "+ ") {
+			line = strings.TrimSpace(line[2:])
+		}
+		if strings.HasPrefix(line, "|") && strings.HasSuffix(line, "|") {
+			line = strings.ReplaceAll(strings.Trim(line, "|"), "|", " ")
+		}
+		// Strip inline emphasis/code delimiters.
+		line = strings.NewReplacer("**", "", "__", "", "~~", "", "`", "").Replace(line)
+		line = strings.TrimSpace(richSummaryWhitespaceRe.ReplaceAllString(line, " "))
+		if line == "" {
+			continue
+		}
+		parts = append(parts, line)
+		totalRunes += len([]rune(line))
+		if totalRunes >= maxSummaryRunes {
+			break
+		}
+	}
+	excerpt := compactRichText(strings.Join(parts, " "), maxSummaryRunes)
+	switch status {
+	case core.CardStatusError:
+		if excerpt == "" {
+			return "Error"
+		}
+		return compactRichText("Error: "+excerpt, maxSummaryRunes)
+	case core.CardStatusDone:
+		if excerpt == "" {
+			return "Done"
+		}
+		return excerpt
+	default:
+		return excerpt
+	}
+}
+
+func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markdown string, streaming bool, statusFooter string, expandTables bool, options ...richCardOptions) ([]byte, error) {
 	reasoningSteps, toolSteps := splitRichStepsByLane(steps)
 	panelMaps := make([]map[string]any, 0, 2)
+	panelComponents := 0
 	if len(reasoningSteps) > 0 {
+		elems := richPanelElements(reasoningSteps, "Thinking...")
 		panelMaps = append(panelMaps, buildRichPanel(
 			richLaneTitle("Reasoning", len(reasoningSteps)),
-			richPanelElements(reasoningSteps, "Thinking..."),
+			elems,
 		))
+		panelComponents += 2 + len(elems)
 	}
 	if len(toolSteps) > 0 {
+		elems := richPanelElements(toolSteps, "No tool steps")
 		panelMaps = append(panelMaps, buildRichPanel(
 			richLaneTitle("Tools", len(toolSteps)),
-			richPanelElements(toolSteps, "No tool steps"),
+			elems,
 		))
+		panelComponents += 2 + len(elems)
 	}
 	if len(panelMaps) == 0 && streaming {
-		panelMaps = append(panelMaps, buildRichPanel("Reasoning", richPanelElements(nil, "Thinking...")))
+		elems := richPanelElements(nil, "Thinking...")
+		panelMaps = append(panelMaps, buildRichPanel("Reasoning", elems))
+		panelComponents += 2 + len(elems)
 	}
 
-	markdownMap := map[string]any{
-		"tag":        "markdown",
-		"element_id": richCardMainTextElementID, // required for cardkit-v1 streaming text update
-		"content":    sanitizeCardMarkdownForCard(markdown),
-	}
+	sanitizedMarkdown := sanitizeCardMarkdownForCard(markdown)
 
 	// Footer: engine pre-composes a multi-line statusFooter (lines separated by \n).
 	// Each line renders as its own dim "notation"-sized markdown block so they
@@ -8048,51 +8149,76 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 		}
 	}
 
+	var bodyElements []map[string]any
+	if expandTables && !streaming {
+		overhead := panelComponents + len(footerElements)
+		if len(footerElements) > 0 {
+			overhead++ // hr separator
+		}
+		bodyElements = buildCardBodyElementsWithLimit(sanitizedMarkdown, cardTableMaxComponents-overhead)
+		if len(bodyElements) == 1 && bodyElements[0]["tag"] == "markdown" {
+			bodyElements[0]["element_id"] = richCardMainTextElementID
+		}
+	} else {
+		bodyElements = []map[string]any{
+			{
+				"tag":        "markdown",
+				"element_id": richCardMainTextElementID, // required for cardkit-v1 streaming text update
+				"content":    sanitizedMarkdown,
+			},
+		}
+	}
+
 	var elements []map[string]any
 	if len(panelMaps) > 0 {
 		elements = append(elements, panelMaps...)
-		elements = append(elements, markdownMap)
-	} else {
-		elements = append(elements, markdownMap)
 	}
+	elements = append(elements, bodyElements...)
 	if len(footerElements) > 0 {
 		// Insert a horizontal separator between body and footer so the boundary is clear.
 		elements = append(elements, map[string]any{"tag": "hr"})
 		elements = append(elements, footerElements...)
 	}
 
-	// Header template color follows status.
-	headerTemplate := "blue"
-	headerTitle := pickThinkingVerb()
-	switch status {
-	case core.CardStatusDone:
-		headerTemplate = "green"
-		headerTitle = "Done"
-	case core.CardStatusError:
-		headerTemplate = "red"
-		headerTitle = "Error"
-	case core.CardStatusThinking, core.CardStatusWorking:
-		headerTemplate = "blue"
-		headerTitle = pickThinkingVerb()
+	cfg := map[string]any{
+		"width_mode":                 "fill",
+		"streaming_mode":             streaming,
+		"update_multi":               true,
+		"enable_forward_interaction": true,
+	}
+	if !streaming {
+		if summary := buildRichCardSummary(status, markdown); summary != "" {
+			cfg["summary"] = map[string]any{"content": summary}
+		}
+	}
+	if streaming && len(options) > 0 && len(options[0].streamingConfig) > 0 {
+		cfg["streaming_config"] = options[0].streamingConfig
 	}
 
 	card := map[string]any{
 		"schema": "2.0",
-		"config": map[string]any{
-			"streaming_mode":             streaming,
-			"update_multi":               true,
-			"enable_forward_interaction": true,
-		},
-		"header": map[string]any{
-			"template": headerTemplate,
-			"title":    map[string]any{"tag": "plain_text", "content": headerTitle},
-		},
-		"body": map[string]any{"elements": elements},
+		"config": cfg,
+		"body":   map[string]any{"elements": elements},
 	}
 
-	if streaming && len(options) > 0 && len(options[0].streamingConfig) > 0 {
-		card["config"].(map[string]any)["streaming_config"] = options[0].streamingConfig
+	// Keep the animated status header while thinking/working and on error,
+	// but omit it on Done so finished replies stay clean and never hijack
+	// Feishu chat-list previews with a generic "Done" banner.
+	switch status {
+	case core.CardStatusDone:
+		// Intentionally omit header on finalized replies.
+	case core.CardStatusError:
+		card["header"] = map[string]any{
+			"template": "red",
+			"title":    map[string]any{"tag": "plain_text", "content": "Error"},
+		}
+	default:
+		card["header"] = map[string]any{
+			"template": "blue",
+			"title":    map[string]any{"tag": "plain_text", "content": pickThinkingVerb()},
+		}
 	}
+
 	return json.Marshal(card)
 }
 

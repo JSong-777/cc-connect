@@ -3062,3 +3062,118 @@ func TestRichCardTypewriterSurvivesCardSizeCompaction(t *testing.T) {
 		t.Fatal("compaction lost body")
 	}
 }
+
+func TestBuildReplyContent_PassesThroughCardJSON(t *testing.T) {
+	richJSON := buildRichCard(core.CardStatusDone, "", nil, "**Google Play** 值得考虑\n\n---\n\n详见 [官方文档](https://example.com)", false, "1.2s")
+	msgType, body := buildReplyContent(richJSON)
+	if msgType != larkim.MsgTypeInteractive {
+		t.Fatalf("msgType = %q, want %q", msgType, larkim.MsgTypeInteractive)
+	}
+	if body != richJSON {
+		t.Fatalf("buildReplyContent double-wrapped Card 2.0 JSON:\ngot:  %s\nwant: %s", body, richJSON)
+	}
+}
+
+func TestBuildRichCard_DoneOmitsHeaderSetsSummaryAndFormatsTables(t *testing.T) {
+	md := strings.Join([]string{
+		"# 一、发行平台对比",
+		"",
+		"**Google Play** 非常值得考虑，详见 [官方政策](https://example.com)。",
+		"",
+		"| 平台 | 费用 | 推荐 |",
+		"|---|---|---|",
+		"| Steam | $100 | 5星 |",
+		"| Google Play | $25 | 4星 |",
+	}, "\n")
+
+	doneJSON := buildRichCard(core.CardStatusDone, "", []core.ToolStep{{Kind: core.ToolStepKindTool, Name: "Bash", Summary: "check", Done: true}}, md, false, "2.1s")
+	var card map[string]any
+	if err := json.Unmarshal([]byte(doneJSON), &card); err != nil {
+		t.Fatalf("invalid card JSON: %v", err)
+	}
+	if _, hasHeader := card["header"]; hasHeader {
+		t.Fatalf("Done rich card should omit header so chat-list preview is never hijacked by 'Done', got header: %#v", card["header"])
+	}
+	cfg := card["config"].(map[string]any)
+	if cfg["width_mode"] != "fill" {
+		t.Fatalf("width_mode = %v, want fill", cfg["width_mode"])
+	}
+	summaryObj, ok := cfg["summary"].(map[string]any)
+	if !ok {
+		t.Fatalf("Done rich card missing config.summary: %#v", cfg)
+	}
+	summary, _ := summaryObj["content"].(string)
+	if summary == "" || summary == "Done" {
+		t.Fatalf("unexpected summary %q", summary)
+	}
+	if strings.Contains(summary, "**") || strings.Contains(summary, "https://") || strings.Contains(summary, "#") {
+		t.Fatalf("summary should strip markdown markup, got %q", summary)
+	}
+	if !strings.Contains(summary, "发行平台对比") {
+		t.Fatalf("summary should reflect reply content, got %q", summary)
+	}
+
+	// Table in finalized rich card should be laid out via column_set or native table.
+	elements := card["body"].(map[string]any)["elements"].([]any)
+	foundTableLayout := false
+	for _, raw := range elements {
+		el := raw.(map[string]any)
+		if el["tag"] == "column_set" || el["tag"] == "table" {
+			foundTableLayout = true
+			break
+		}
+	}
+	if !foundTableLayout {
+		t.Fatalf("finalized rich card should expand markdown tables via buildCardBodyElements: %s", doneJSON)
+	}
+
+	// Working and Error states keep their colored status headers.
+	workingJSON := buildRichCard(core.CardStatusWorking, "", nil, "working...", true, "")
+	var workingCard map[string]any
+	if err := json.Unmarshal([]byte(workingJSON), &workingCard); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := workingCard["header"].(map[string]any); !ok {
+		t.Fatalf("Working rich card should retain blue status header: %s", workingJSON)
+	}
+
+	errJSON := buildRichCard(core.CardStatusError, "", nil, "timeout reached", false, "")
+	var errCard map[string]any
+	if err := json.Unmarshal([]byte(errJSON), &errCard); err != nil {
+		t.Fatal(err)
+	}
+	errHeader, ok := errCard["header"].(map[string]any)
+	if !ok || errHeader["template"] != "red" {
+		t.Fatalf("Error rich card should retain red status header: %s", errJSON)
+	}
+	errSummary := errCard["config"].(map[string]any)["summary"].(map[string]any)["content"].(string)
+	if !strings.HasPrefix(errSummary, "Error:") {
+		t.Fatalf("Error rich card summary = %q, want Error: prefix", errSummary)
+	}
+}
+
+func TestSplitMarkdownByTables_OverflowRichCardsNotDoubleWrapped(t *testing.T) {
+	p := &Platform{}
+	var sb strings.Builder
+	for i := 1; i <= 8; i++ {
+		fmt.Fprintf(&sb, "# 第 %d 部分\n\n这是第 %d 节的 **说明**。\n\n| 列A | 列B | 列C |\n|---|---|---|\n| 行1 | 值%d | 备注 |\n\n", i, i, i)
+	}
+	parts := p.SplitMarkdownByTables(sb.String())
+	if len(parts) != 3 {
+		t.Fatalf("len(parts) = %d, want 3", len(parts))
+	}
+	for idx, part := range parts {
+		footer := ""
+		if idx == len(parts)-1 {
+			footer = "10.0s"
+		}
+		cardJSON := p.BuildRichCard(core.CardStatusDone, "", nil, part, false, footer)
+		if len(cardJSON) > maxRichCardJSONBytes {
+			t.Fatalf("part %d exceeded maxRichCardJSONBytes: %d", idx, len(cardJSON))
+		}
+		msgType, body := buildReplyContent(cardJSON)
+		if msgType != larkim.MsgTypeInteractive || body != cardJSON {
+			t.Fatalf("part %d was corrupted by buildReplyContent: msgType=%q", idx, msgType)
+		}
+	}
+}
