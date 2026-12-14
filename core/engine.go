@@ -6550,6 +6550,50 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventUserInputRequest:
+			if event.RequestID == "" || len(event.Questions) == 0 {
+				break
+			}
+			// An async user-input prompt (e.g. Codex request_user_input_async) is a
+			// visible break in the chat stream, just like EventPermissionRequest.
+			// Flush pending text and finalize+reset any active rich card / stream
+			// preview / compact progress card BEFORE posting the question so that
+			// post-answer progress and the final answer open a fresh card BELOW the
+			// question instead of silently updating the old card above it.
+			previewActive := sp.canPreview()
+			if len(textParts) > segmentStart {
+				if !previewActive {
+					segment := strings.Join(textParts[segmentStart:], "")
+					if segment != "" {
+						for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
+							sendWorkspace(p, replyCtx, chunk)
+						}
+					}
+				}
+				segmentStart = len(textParts)
+				silentHold = false
+			}
+			if hasRichCard {
+				if cardMessageID != nil {
+					card := buildResolvedRichCard(CardStatusDone, "", toolSteps, richCardText(), false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					if updater, ok := p.(MessageUpdater); ok {
+						if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
+							slog.Debug("rich card: failed to freeze before async user input", "platform", p.Name(), "error", err)
+						}
+					}
+				}
+				cardMessageID = nil
+				richSegmentStart = len(partialText)
+				toolSteps = nil
+				lastRichCardUpdate = time.Time{}
+				lastRichCardLen = 0
+			}
+			sp.freeze()
+			if previewActive {
+				sp.detachPreview()
+			}
+			sp.unfreeze()
+			cp.Finalize(ProgressCardStateCompleted)
+			cp = newCompactProgressWriter(e.ctx, p, replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
 			e.showAsyncUserInput(state, p, replyCtx, event)
 
 		case EventPermissionRequest:

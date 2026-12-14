@@ -1,7 +1,9 @@
 package core
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -256,5 +258,109 @@ func TestAsyncUserInput_CardAnswerRenderedSuppressesEcho(t *testing.T) {
 					c.name, rendered, echoes, want, p.getSent())
 			}
 		}
+	}
+}
+
+type orderedRichCardPlatform struct {
+	stubRichCardSilentPlatform
+	logMu  sync.Mutex
+	events []string
+}
+
+func (p *orderedRichCardPlatform) SendPreviewStart(ctx context.Context, rctx any, content string) (any, error) {
+	h, err := p.stubRichCardSilentPlatform.SendPreviewStart(ctx, rctx, content)
+	p.logMu.Lock()
+	p.events = append(p.events, fmt.Sprintf("start:%v:%s", h, content))
+	p.logMu.Unlock()
+	return h, err
+}
+
+func (p *orderedRichCardPlatform) UpdateMessage(ctx context.Context, handle any, content string) error {
+	p.logMu.Lock()
+	p.events = append(p.events, fmt.Sprintf("update:%v:%s", handle, content))
+	p.logMu.Unlock()
+	return p.stubRichCardSilentPlatform.UpdateMessage(ctx, handle, content)
+}
+
+func (p *orderedRichCardPlatform) Send(ctx context.Context, rctx any, content string) error {
+	p.logMu.Lock()
+	p.events = append(p.events, fmt.Sprintf("send:%s", content))
+	p.logMu.Unlock()
+	return p.stubRichCardSilentPlatform.Send(ctx, rctx, content)
+}
+
+func (p *orderedRichCardPlatform) Reply(ctx context.Context, rctx any, content string) error {
+	p.logMu.Lock()
+	p.events = append(p.events, fmt.Sprintf("reply:%s", content))
+	p.logMu.Unlock()
+	return p.stubRichCardSilentPlatform.Reply(ctx, rctx, content)
+}
+
+// Regression test for Codex request_user_input_async + card_mode="rich":
+// EventUserInputRequest must finalize and reset the pre-question rich card so
+// post-question progress and the final answer appear in a NEW card below the
+// question instead of silently updating the old card above it.
+func TestAsyncUserInput_RichCardRotatesBelowQuestion(t *testing.T) {
+	p := &orderedRichCardPlatform{
+		stubRichCardSilentPlatform: stubRichCardSilentPlatform{
+			stubPlatformEngine: stubPlatformEngine{n: "feishu"},
+		},
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetDisplayConfig(DisplayCfg{
+		Mode:             "full",
+		CardMode:         "rich",
+		ThinkingMessages: true,
+		ThinkingMaxLen:   0,
+		ToolMaxLen:       500,
+		ToolMessages:     true,
+	})
+	sessionKey := "feishu:codex-async-rich"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-codex-async-rich")
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx-codex-async-rich",
+	}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventThinking, Content: "Checking board schematics"}
+	agentSession.events <- Event{Type: EventUserInputRequest, RequestID: "q-async-1", Questions: testQuestions()}
+	agentSession.events <- Event{Type: EventThinking, Content: "Building final firmware"}
+	agentSession.events <- Event{Type: EventResult, Content: "Final delivery below question", Done: true}
+
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-codex-async-rich", time.Now(), nil, nil, state.replyCtx, 0)
+
+	starts, _, _, _ := p.snapshot()
+	if len(starts) != 2 {
+		t.Fatalf("expected 2 rich cards (pre-question + post-question), got %d; events=%v", len(starts), p.events)
+	}
+
+	idxStart1, idxSeal1, idxQuestion, idxStart2, idxFinal2 := -1, -1, -1, -1, -1
+	for i, ev := range p.events {
+		switch {
+		case idxStart1 == -1 && strings.HasPrefix(ev, "start:handle-1:"):
+			idxStart1 = i
+		case strings.HasPrefix(ev, "update:handle-1:") && strings.Contains(ev, "status=done"):
+			idxSeal1 = i
+		case strings.Contains(ev, "Which database?"):
+			idxQuestion = i
+		case idxStart2 == -1 && strings.HasPrefix(ev, "start:handle-2:"):
+			idxStart2 = i
+		case strings.HasPrefix(ev, "update:handle-2:") && strings.Contains(ev, "Final delivery below question") && strings.Contains(ev, "status=done"):
+			idxFinal2 = i
+		}
+		if idxQuestion != -1 && i > idxQuestion && strings.HasPrefix(ev, "update:handle-1:") {
+			t.Fatalf("handle-1 (pre-question card) was mutated AFTER question was posted: %v", p.events)
+		}
+	}
+	if idxStart1 == -1 || idxSeal1 == -1 || idxQuestion == -1 || idxStart2 == -1 || idxFinal2 == -1 {
+		t.Fatalf("missing expected lifecycle events (start1=%d seal1=%d q=%d start2=%d final2=%d): %v",
+			idxStart1, idxSeal1, idxQuestion, idxStart2, idxFinal2, p.events)
+	}
+	if !(idxStart1 < idxSeal1 && idxSeal1 < idxQuestion && idxQuestion < idxStart2 && idxStart2 < idxFinal2) {
+		t.Fatalf("wrong ordering (start1=%d seal1=%d q=%d start2=%d final2=%d): %v",
+			idxStart1, idxSeal1, idxQuestion, idxStart2, idxFinal2, p.events)
 	}
 }
